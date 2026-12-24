@@ -126,7 +126,8 @@ impl JitoJsonRpcSDK {
     pub async fn send_bundle(&self, params: Option<Value>, uuid: Option<&str>) -> Result<Value, anyhow::Error> {
         let mut endpoint = "/bundles".to_string();
         
-        if let Some(uuid) = uuid {
+        // Fall back to the UUID the SDK was created with, like the other bundle methods.
+        if let Some(uuid) = uuid.or(self.uuid.as_deref()) {
             endpoint = format!("{}?uuid={}", endpoint, uuid);
         }
     
@@ -209,5 +210,84 @@ impl JitoJsonRpcSDK {
     // Helper method 
     pub fn prettify(value: Value) -> PrettyJsonValue {
         PrettyJsonValue(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    // Sends a bundle to a one-shot local server and returns the request line it received.
+    async fn send_bundle_request_line(sdk_uuid: Option<&str>, call_uuid: Option<&str>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            // Read the headers and the full body so closing the socket doesn't reset it.
+            let complete = |request: &[u8]| {
+                let text = String::from_utf8_lossy(request);
+                let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                    return false;
+                };
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                body.len() >= length
+            };
+            while !complete(&request) {
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert_ne!(read, 0, "connection closed before the request arrived");
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let body = r#"{"jsonrpc":"2.0","result":"bundle-id","id":1}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            let request = String::from_utf8(request).unwrap();
+            request.lines().next().unwrap().to_string()
+        });
+
+        let sdk = JitoJsonRpcSDK::new(&format!("http://{address}"), sdk_uuid.map(str::to_string));
+        sdk.send_bundle(Some(json!(["tx"])), call_uuid)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("send_bundle never reached the server")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn send_bundle_uuid_selection() {
+        assert_eq!(
+            send_bundle_request_line(Some("sdk"), None).await,
+            "POST /bundles?uuid=sdk HTTP/1.1"
+        );
+        assert_eq!(
+            send_bundle_request_line(Some("sdk"), Some("call")).await,
+            "POST /bundles?uuid=call HTTP/1.1"
+        );
+        assert_eq!(
+            send_bundle_request_line(None, Some("call")).await,
+            "POST /bundles?uuid=call HTTP/1.1"
+        );
+        assert_eq!(
+            send_bundle_request_line(None, None).await,
+            "POST /bundles HTTP/1.1"
+        );
     }
 }
